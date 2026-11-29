@@ -14,7 +14,7 @@ The input file is `CRISPR_dataset.txt`. It must have `guideNames` and `geneNames
 
 ## Analysis
 
-The report is in `CRISPR_screen_analysis(2).Rmd`:
+The report is in `CRISPR_screen_analysis.Rmd`:
 
 1. Validate the guide annotation, sample names, and raw counts. Filter guides using T0 counts only: at least 10 counts in at least three of the ten T0 libraries.
 2. Calculate descriptive T0-to-T12 guide changes using TMM-adjusted log2 counts per million. These summaries check direction and guide agreement; they are not gene-level tests.
@@ -33,7 +33,7 @@ The T0 and T12 libraries with the same condition and letter are treated as a mat
 From the directory containing the Rmd and input data, render the report in R:
 
 ```r
-rmarkdown::render("CRISPR_screen_analysis(2).Rmd")
+rmarkdown::render("CRISPR_screen_analysis.Rmd")
 ```
 
 The report writes intermediate MAGeCK files to `mageck_mle/`, including the exported raw counts, design matrix, run log, and `primary.gene_summary.txt`. Rendering runs MAGeCK-MLE and its permutations, so it can take time. The input dataset and MAGeCK environment are required; the Rmd alone is not a self-contained analysis.
