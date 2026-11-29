@@ -1,0 +1,1220 @@
+---
+title: "Pooled CRISPR knockout screen: treatment versus control"
+author: "Tamim Hussein"
+date: "2026-11-22"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+library(edgeR)
+```
+
+## Aim and experimental design
+
+The dataset is a pooled KO-CRISPR experiment with 10 samples divided in two groups: control and treatment. For each sample we have the amount of guideRNA at T0 and at T12. The homework asks which genes are differentially expressed. These data measure guide counts, so the test identifies genes whose knockout guides are differentially represented under treatment.
+
+The outcome is guide representation (abundance) in a pooled CRISPR knockout screen. There are four guides per targeted gene. The primary question is whether the T0-to-T12 change differs between treatment and control. MAGeCK-MLE is the primary gene-level method; edgeR is a secondary guide-level screen. The analysis compares the T0-to-T12 change in treatment with the corresponding change in controls.
+
+## Input guide counts and annotation
+
+This dataset begins with an already counted sgRNA matrix. Read mapping and sequence-level preprocessing are not available here. The code checks guide IDs, gene annotation, raw counts, and sample names.
+
+```{r import, include=FALSE}
+# Read Data
+input_file <- "CRISPR_dataset.txt"
+data <- read.delim(input_file, check.names = FALSE)
+
+count_columns <- grep("^t(0|12)_(control|treat)_[A-E]$", names(data), value = TRUE)
+expected_columns <- as.vector(outer(
+  c("t0_control", "t0_treat", "t12_control", "t12_treat"),
+  LETTERS[1:5], paste, sep = "_"
+))
+stopifnot(
+  all(c("guideNames", "geneNames") %in% names(data)),
+  length(count_columns) == 20L,
+  setequal(count_columns, expected_columns),
+  !anyNA(data[, c("guideNames", "geneNames")]),
+  !anyDuplicated(data$guideNames)
+)
+
+counts <- as.matrix(data[, count_columns, drop = FALSE])
+stopifnot(is.numeric(counts), !anyNA(counts), all(counts >= 0),
+          all(counts == floor(counts)))
+rownames(counts) <- data$guideNames
+
+dim(data)
+length(unique(data$guideNames))
+length(unique(data$geneNames))
+quantile(as.numeric(table(data$geneNames)))
+```
+
+```{r dataset-summary}
+knitr::kable(data.frame(
+  guides = nrow(counts),
+  targeted_genes = length(unique(data$geneNames)),
+  samples = ncol(counts),
+  guides_per_gene = paste(range(as.integer(table(data$geneNames))),
+                          collapse = "-")
+))
+```
+
+## Sample annotation and count quality control
+
+```{r samples-and-qc, include=FALSE}
+sample_info <- data.frame(
+  sample = count_columns,
+  time = factor(sub("^t(0|12)_.*$", "t\\1", count_columns),
+                levels = c("t0", "t12")),
+  condition = factor(sub("^t(0|12)_(control|treat)_[A-E]$", "\\2", count_columns),
+                     levels = c("control", "treat")),
+  replicate = sub("^.*_([A-E])$", "\\1", count_columns),
+  stringsAsFactors = FALSE
+)
+sample_info$sample_id <- factor(paste(sample_info$condition,
+                                       sample_info$replicate, sep = "_"))
+sample_info$t12_treat <- as.integer(sample_info$time == "t12" &
+                                      sample_info$condition == "treat")
+stopifnot(all(table(sample_info$sample_id) == 2L),
+          all(table(sample_info$time, sample_info$condition) == 5L))
+knitr::kable(sample_info)
+
+library_sizes <- colSums(counts)
+knitr::kable(data.frame(sample = names(library_sizes),
+                        total_guide_counts = as.numeric(library_sizes)))
+stopifnot(all(library_sizes > 0))
+```
+
+```{r sample-design-summary}
+knitr::kable(as.data.frame(table(sample_info$time,
+                                  sample_info$condition)))
+knitr::kable(aggregate(
+  total_guide_counts ~ time + condition,
+  data = transform(sample_info,
+                   total_guide_counts = as.numeric(library_sizes)),
+  FUN = function(x) round(mean(x))
+))
+```
+
+## Filtering and normalization
+
+The retained raw counts and guide-to-gene annotation will be input to MAGeCK-MLE, which estimates its own size factors. TMM factors below apply to the edgeR screening analysis and are not MAGeCK-MLE input.
+
+Filter using **T0 only** so guides genuinely depleted by T12 remain eligible. The illustrative rule retains guides with at least 10 counts in at least 3 of the 10 baseline samples. Inspect baseline depths before finalizing this cutoff. TMM normalization adjusts for library size and composition; inspect the factors and controls because widespread selection can challenge the usual assumption that most guides are stable.
+
+```{r filter-normalize, include=FALSE}
+t0_columns <- sample_info$sample[sample_info$time == "t0"]
+keep <- rowSums(counts[, t0_columns, drop = FALSE] >= 10L) >= 3L
+data.frame(guides_before = nrow(counts), guides_retained = sum(keep),
+           guides_removed = sum(!keep))
+stopifnot(any(keep))
+
+dge <- DGEList(counts = counts[keep, , drop = FALSE],
+               genes = data.frame(
+                 guideNames = data$guideNames[keep],
+                 geneNames = data$geneNames[keep]
+               ))
+dge <- calcNormFactors(dge, method = "TMM")
+knitr::kable(data.frame(sample = colnames(dge),
+                        library_size = dge$samples$lib.size,
+                        norm_factor = dge$samples$norm.factors))
+
+```
+
+```{r filtering-summary}
+knitr::kable(data.frame(
+  guides_before = nrow(counts),
+  guides_retained = sum(keep),
+  genes_retained = length(unique(dge$genes$geneNames)),
+  TMM_factor_min = min(dge$samples$norm.factors),
+  TMM_factor_max = max(dge$samples$norm.factors)
+), digits = 3)
+```
+
+## Descriptive treatment-specific change
+
+### Define normalized guide counts and handle zero counts
+
+```{r}
+stopifnot(identical(colnames(dge$counts), sample_info$sample))
+
+# TMM-adjusted counts per million for inspection.
+normalized_cpm <- edgeR::cpm(
+  dge, log = FALSE, normalized.lib.sizes = TRUE
+)
+
+# edgeR adds a library-size-adjusted prior count before taking log2.
+# This makes the descriptive change finite when a T12 count is zero.
+log_cpm <- edgeR::cpm(
+  dge, log = TRUE, prior.count = 2,
+  normalized.lib.sizes = TRUE
+)
+
+stopifnot(all(is.finite(log_cpm)))
+head(normalized_cpm)
+```
+
+### Calculate within-lineage T12/T0 log2 fold changes
+
+```{r}
+pairs <- split(seq_len(nrow(sample_info)), sample_info$sample_id)
+
+stopifnot(
+  length(pairs) == 10L,
+  all(vapply(pairs, function(ii) {
+    identical(sort(as.character(sample_info$time[ii])),
+              c("t0", "t12"))
+  }, logical(1)))
+)
+
+guide_log2_change <- do.call(cbind, lapply(pairs, function(ii) {
+  t0  <- sample_info$sample[ii][sample_info$time[ii] == "t0"]
+  t12 <- sample_info$sample[ii][sample_info$time[ii] == "t12"]
+  
+  log_cpm[, t12] - log_cpm[, t0]
+}))
+
+colnames(guide_log2_change) <- names(pairs)
+rownames(guide_log2_change) <- dge$genes$guideNames
+
+head(guide_log2_change)
+```
+
+### Compare treated and control changes
+
+```{r}
+control_pairs <- paste0("control_", LETTERS[1:5])
+treat_pairs   <- paste0("treat_", LETTERS[1:5])
+
+guide_change_summary <- data.frame(
+  guideNames = dge$genes$guideNames,
+  geneNames = dge$genes$geneNames,
+  mean_control_change = rowMeans(
+    guide_log2_change[, control_pairs, drop = FALSE]
+  ),
+  mean_treat_change = rowMeans(
+    guide_log2_change[, treat_pairs, drop = FALSE]
+  )
+)
+
+guide_change_summary$treatment_specific_change <-
+  guide_change_summary$mean_treat_change -
+  guide_change_summary$mean_control_change
+
+gene_change_summary <- aggregate(
+  treatment_specific_change ~ geneNames,
+  data = guide_change_summary,
+  FUN = median
+)
+
+gene_change_summary <- gene_change_summary[
+  order(-abs(gene_change_summary$treatment_specific_change)),
+]
+
+head(gene_change_summary, 20)
+```
+
+## Primary gene-level inference: MAGeCK-MLE
+
+MAGeCK-MLE is the primary analysis of treatment-specific guide selection. Its negative binomial model uses guide counts, sample size factors, guide efficiency, and gene-level effects. The fitted treatment-specific effect and gene-level FDR define the primary hit list. Its guide-efficiency mixture is distinct from a zero-inflated NB count model.
+
+### Prepare retained raw guide counts and gene annotation
+
+Do not supply TMM-adjusted counts or the descriptive T12/T0 ratios to MAGeCK-MLE; retain raw integers and keep the same guide set as the edgeR screen.
+
+```{r}
+mageck_dir <- "mageck_mle"
+dir.create(mageck_dir, showWarnings = FALSE)
+
+count_file <- file.path(mageck_dir, "guide_counts.tsv")
+
+mageck_counts <- data.frame(
+  sgRNA = dge$genes$guideNames,
+  Gene = dge$genes$geneNames,
+  dge$counts,
+  check.names = FALSE
+)
+
+stopifnot(
+  identical(colnames(mageck_counts)[-(1:2)], sample_info$sample),
+  !anyDuplicated(mageck_counts$sgRNA),
+  all(as.matrix(mageck_counts[, -(1:2)]) >= 0)
+)
+
+write.table(
+  mageck_counts, count_file,
+  sep = "\t", quote = FALSE,
+  row.names = FALSE
+)
+```
+
+### Specify the T0 reference, time-by-treatment contrast, and replicates
+
+The design uses a block for each control or treated lineage (A--E) measured at T0 and T12. The `treat_extra` coefficient compares the treatment change over time with the control change. This interpretation assumes the within-lineage T0/T12 labels represent matched samples; matching between treatment and control letters is not assumed.
+
+```{r}
+# One block per matched T0/T12 lineage within each condition.
+stopifnot(all(table(sample_info$sample_id) == 2L))
+
+mageck_design <- model.matrix(
+  ~ sample_id + time + t12_treat,
+  data = sample_info
+)
+
+stopifnot(
+  ncol(mageck_design) == 12L,
+  identical(colnames(mageck_design)[c(1, 11, 12)],
+            c("(Intercept)", "timet12", "t12_treat")),
+  qr(mageck_design)$rank == ncol(mageck_design)
+)
+
+colnames(mageck_design) <- c(
+  "baseline",
+  paste0("block_", levels(sample_info$sample_id)[-1]),
+  "time_t12",
+  "treat_extra"
+)
+
+design_table <- cbind(
+  data.frame(Samples = sample_info$sample),
+  as.data.frame(mageck_design, check.names = FALSE)
+)
+
+stopifnot(
+  identical(design_table$Samples, colnames(dge$counts)),
+  all(mageck_design %in% 0:1),
+  all(mageck_design[, "baseline"] == 1),
+  any(rowSums(mageck_design) == 1)
+)
+
+design_file <- file.path(mageck_dir, "design.tsv")
+write.table(
+  design_table, design_file,
+  sep = "\t", quote = FALSE,
+  row.names = FALSE
+)
+
+design_table
+```
+
+### Fit MAGeCK-MLE and report gene effects
+
+The gene summary provides the treatment-specific beta, permutation p-value, and FDR. Positive and negative beta scores describe enrichment or depletion of knockout guides, not target-gene RNA expression.
+
+```{r mageck-run, include=FALSE}
+stopifnot(file.exists(count_file), file.exists(design_file))
+dir.create(mageck_dir, recursive = TRUE, showWarnings = FALSE)
+
+wsl_prefix <- c("--distribution", "Ubuntu",
+                "--user", "tamim", "--exec")
+
+# Convert an existing Windows file or directory to its Ubuntu path.
+to_wsl_path <- function(path) {
+  windows_path <- normalizePath(path, winslash = "\\", mustWork = TRUE)
+  
+  result <- system2(
+    "wsl.exe",
+    args = c(wsl_prefix, "wslpath", "-a", shQuote(windows_path)),
+    stdout = TRUE,
+    stderr = TRUE
+  )
+  
+  status <- attr(result, "status")
+  if (!is.null(status) && status != 0L) {
+    stop("Could not convert path: ", path, "\n", paste(result, collapse = "\n"))
+  }
+  
+  trimws(result[1])
+}
+
+output_prefix <- file.path(mageck_dir, "primary")
+console_log <- file.path(mageck_dir, "console.log")
+
+# Convert the existing directory, then append the output filename.
+wsl_output_prefix <- paste0(to_wsl_path(mageck_dir), "/primary")
+
+status <- system2(
+  "wsl.exe",
+  args = c(
+    wsl_prefix,
+    "/home/tamim/miniconda3/bin/conda",
+    "run", "-n", "mageckenv",
+    "mageck", "mle",
+    "-k", shQuote(to_wsl_path(count_file)),
+    "-d", shQuote(to_wsl_path(design_file)),
+    "-n", shQuote(wsl_output_prefix),
+    "--norm-method", "median",
+    "--update-efficiency",
+    "--permutation-round", "10",
+    "--threads", "8"
+  ),
+  stdout = console_log,
+  stderr = console_log
+)
+
+if (status != 0L) {
+  stop(
+    "MAGeCK-MLE failed. Last console messages:\n",
+    paste(tail(readLines(console_log, warn = FALSE), 30),
+          collapse = "\n")
+  )
+}
+
+gene_file <- paste0(output_prefix, ".gene_summary.txt")
+stopifnot(file.exists(gene_file))
+
+mle_raw <- read.delim(gene_file, check.names = FALSE)
+
+wanted <- c(
+  "Gene", "sgRNA",
+  "treat_extra|beta",
+  "treat_extra|p-value",
+  "treat_extra|fdr"
+)
+stopifnot(all(wanted %in% names(mle_raw)))
+
+mle_results <- data.frame(
+  geneNames = mle_raw$Gene,
+  n_guides = mle_raw$sgRNA,
+  beta = mle_raw[["treat_extra|beta"]],
+  p_value = mle_raw[["treat_extra|p-value"]],
+  FDR = mle_raw[["treat_extra|fdr"]]
+)
+
+mle_results <- mle_results[
+  order(mle_results$FDR, mle_results$p_value),
+]
+head(mle_results, 20)
+
+mageck_log <- paste0(output_prefix, ".log")
+if (file.exists(mageck_log)) {
+  tail(readLines(mageck_log, warn = FALSE), 30)
+}
+```
+
+```{r mageck-results}
+knitr::kable(head(mle_results, 20), digits = 4)
+```
+
+### Define the primary gene hit list and assess guide agreement
+
+Primary hits have MAGeCK-MLE gene-level FDR below 0.05. Guide concordance provides descriptive support.
+
+```{r primary-hits}
+stopifnot(exists("guide_change_summary"))
+
+mle_hits <- subset(mle_results, !is.na(FDR) & FDR < 0.05)
+
+mle_hits$direction <- ifelse(
+  mle_hits$beta > 0, "Enriched",
+  ifelse(mle_hits$beta < 0, "Depleted", "No change")
+)
+
+guide_effects_by_gene <- split(
+  guide_change_summary$treatment_specific_change,
+  guide_change_summary$geneNames
+)
+
+mle_hits$n_guides_same_direction <- vapply(
+  seq_len(nrow(mle_hits)),
+  function(i) {
+    effects <- guide_effects_by_gene[[mle_hits$geneNames[i]]]
+    sum(sign(effects) == sign(mle_hits$beta[i]))
+  },
+  integer(1)
+)
+
+head(mle_hits, 20)
+table(mle_hits$direction)
+table(mle_hits$n_guides_same_direction)
+```
+
+## Secondary edgeR screen of differential guide representation
+
+### edgeR quasi-likelihood model
+
+Each guide's count is modeled with a negative binomial generalized linear model and a log link. `sample_id` accounts for pairing between T0 and T12, `timet12` captures the change in controls, and `t12_treat` is the **additional change under treatment**. Thus, its log2 fold change compares the treated T12/T0 ratio with the control T12/T0 ratio. Testing treatment against control at T12 alone would answer a different question.
+
+The edgeR quasi-likelihood model provides a secondary guide-level analysis. Its fitted values also support the exploratory zero diagnostics in the appendix. It is distinct from MAGeCK-MLE.
+
+```{r model-fit, include=FALSE}
+# Paired T0/T12 model: treatment effect on the change over time
+design <- model.matrix(~ sample_id + time + t12_treat,
+                       data = sample_info)
+stopifnot(qr(design)$rank == ncol(design))
+
+dge <- estimateDisp(dge, design, robust = TRUE)
+fit <- glmQLFit(dge, design, robust = TRUE)
+```
+
+```{r guide-and-gene-tests}
+test <- glmQLFTest(fit, coef = "t12_treat")
+
+# Guide-level results
+guide_results <- topTags(test, n = Inf)$table
+stopifnot(all(c("guideNames", "geneNames") %in% names(guide_results)))
+
+# Gene-level CAMERA test: group retained guides by target gene
+gene_indices <- split(seq_len(nrow(dge)), dge$genes$geneNames)
+gene_indices <- gene_indices[lengths(gene_indices) >= 2]
+
+gene_results <- camera(
+  fit,
+  index = gene_indices,
+  design = design,
+  contrast = which(colnames(design) == "t12_treat"),
+  inter.gene.cor = NA
+)
+
+gene_results$geneNames <- rownames(gene_results)
+rownames(gene_results) <- NULL
+
+# Add guide agreement as descriptive evidence
+guide_by_gene <- split(guide_results, guide_results$geneNames)
+
+guide_summary <- do.call(rbind, lapply(guide_by_gene, function(x) {
+  data.frame(
+    geneNames = x$geneNames[1],
+    median_guide_logFC = median(x$logFC),
+    significant_guides = sum(x$FDR < 0.05),
+    guides_up = sum(x$logFC > 0),
+    guides_down = sum(x$logFC < 0)
+  )
+}))
+
+gene_results <- merge(gene_results, guide_summary,
+                      by = "geneNames", sort = FALSE)
+gene_results <- gene_results[order(gene_results$FDR,
+                                   gene_results$PValue), ]
+
+# CAMERA screening candidates
+camera_candidates <- subset(gene_results, FDR < 0.05)
+head(camera_candidates, 20)
+table(camera_candidates$Direction)
+```
+
+### Guide agreement and CAMERA screening candidates
+
+Each gene has four guides in the original data. A useful first check is whether all four move in the same direction. The table below is **descriptive**: the median guide log2 fold change is not a fitted gene-level test, and guide FDRs must not be interpreted as gene-level FDRs. The CAMERA result is a competitive gene-set test of the guides targeting each gene against the other guides. Its null hypothesis differs from the MAGeCK-MLE gene-level selection test. Guide agreement and CAMERA FDR serve as supporting evidence, not the primary hit list.
+
+```{r gene-summary}
+by_gene <- split(guide_results, guide_results$geneNames)
+gene_summary <- do.call(rbind, lapply(by_gene, function(g) {
+  data.frame(geneNames = g$geneNames[1],
+             n_guides = nrow(g),
+             median_logFC = median(g$logFC),
+             n_guide_FDR_below_0.05 = sum(g$FDR < 0.05),
+             n_guides_positive = sum(g$logFC > 0),
+             n_guides_negative = sum(g$logFC < 0))
+}))
+rownames(gene_summary) <- NULL
+gene_summary <- gene_summary[order(-gene_summary$n_guide_FDR_below_0.05,
+                                   -abs(gene_summary$median_logFC)), ]
+knitr::kable(head(gene_summary, 20), digits = 3)
+```
+
+## Comparison of primary and screening results
+
+Compare the primary MAGeCK-MLE gene calls with guide-level edgeR effects and competitive CAMERA candidates. The methods test different hypotheses, so compare hit membership and effect direction rather than beta and log2 fold-change magnitudes.
+
+```{r method-comparison}
+primary <- data.frame(
+  geneNames = mle_results$geneNames,
+  mle_beta = mle_results$beta,
+  mle_FDR = mle_results$FDR,
+  mle_hit = !is.na(mle_results$FDR) & mle_results$FDR < 0.05
+)
+
+screen <- data.frame(
+  geneNames = gene_results$geneNames,
+  camera_FDR = gene_results$FDR,
+  camera_direction = gene_results$Direction,
+  edgeR_median_logFC = gene_results$median_guide_logFC,
+  significant_guides = gene_results$significant_guides
+)
+
+comparison <- merge(primary, screen, by = "geneNames", all.x = TRUE)
+
+comparison$camera_candidate <-
+  !is.na(comparison$camera_FDR) & comparison$camera_FDR < 0.05
+
+comparison$guide_direction_agrees <-
+  sign(comparison$mle_beta) == sign(comparison$edgeR_median_logFC)
+
+comparison$classification <- with(comparison, ifelse(
+  mle_hit & camera_candidate, "Both",
+  ifelse(mle_hit, "MAGeCK-MLE only",
+         ifelse(camera_candidate, "CAMERA only", "Neither"))
+))
+
+table(comparison$classification)
+table(comparison$guide_direction_agrees[comparison$mle_hit],
+      useNA = "ifany")
+
+discordant <- subset(
+  comparison,
+  classification %in% c("MAGeCK-MLE only", "CAMERA only") |
+    (mle_hit & !is.na(guide_direction_agrees) &
+       !guide_direction_agrees)
+)
+
+discordant <- discordant[order(discordant$mle_FDR), ]
+# Detailed discordant genes and guide effects appear in the appendix.
+```
+
+## Conclusions
+
+MAGeCK-MLE was selected as the primary gene-level method to test whether guide representation changed differently from T0 to T12 under treatment than under control. At a gene-level FDR threshold of 0.05, 19 genes were identified: 14 showed relative depletion of knockout guides and five showed enrichment. Guide-level descriptive changes supported the fitted direction for all four guides in 18 of the 19 genes and for three guides in the remaining gene.
+
+The secondary edgeR/CAMERA analysis produced a different candidate set. Among the discordant results shown, 12 MAGeCK-MLE hits did not meet CAMERA’s FDR threshold, while five CAMERA candidates did not meet MAGeCK-MLE’s threshold. Most displayed effects had consistent directions, suggesting that the disagreement concerns statistical evidence rather than the sign of the observed change. CAMERA uses a competitive guide-set test, so its FDR answers a different question from the primary MAGeCK-MLE result.
+
+These are differences in knockout-guide representation. The data do not directly measure RNA expression of the targeted genes.
+
+## References
+
+Li et al. (2015). *Quality control, modeling, and visualization of CRISPR screens with MAGeCK-VISPR.* <https://doi.org/10.1186/s13059-015-0843-6>
+
+Dai et al. (2014). *edgeR: a versatile tool for the analysis of shRNA-seq and CRISPR-Cas9 genetic screens.* <https://pmc.ncbi.nlm.nih.gov/articles/PMC4023662/>
+
+# Appendix: exploratory diagnostics and implementation details
+
+The following analyses document count sparsity and model checks. They do not define the primary gene hit list. They run after the main analysis so they can use the fitted edgeR model and MAGeCK-MLE results.
+
+## A. Observed zero counts and guide dropout
+
+### Sample depths and observed zero counts
+
+```{r observed-zeros-by-sample}
+zero_check <- data.frame(
+  sample_info[, c("sample", "time", "condition", "sample_id")],
+  library_size = colSums(counts),
+  zero_guides = colSums(counts == 0),
+  percent_zero = 100 * colMeans(counts == 0)
+)
+
+zero_check[order(zero_check$condition,
+                 zero_check$sample_id,
+                 zero_check$time), ]
+
+aggregate(
+  percent_zero ~ time + condition,
+  data = zero_check,
+  FUN = function(x) c(mean = mean(x), range = range(x))
+)
+```
+
+What we found:
+
+All 10 T0 samples have **zero guides with a count of zero**. By T12, the average is about **5.85% in controls** and **6.26% in treatment**, a difference of **0.42 percentage points** (about 166 guides per sample). The reported library sizes are all approximately 8 million counts. This shows more guide dropout under treatment, but does **not yet show zero inflation**: the NB model may predict those zeros.
+
+### Repeated guide dropout across T12 replicates
+
+```{r observed-zeros-by-guide}
+for (group in c("control", "treat")) {
+  cols <- sample_info$time == "t12" & sample_info$condition == group
+  zeros_per_guide <- rowSums(counts[, cols, drop = FALSE] == 0)
+  cat("\n", group, "\n")
+  print(table(factor(zeros_per_guide, levels = 0:5)))
+}
+```
+
+### Genes with zeros in control and treatment
+
+```{r observed-zeros-by-gene}
+control_cols <- sample_info$time == "t12" &
+  sample_info$condition == "control"
+treat_cols <- sample_info$time == "t12" &
+  sample_info$condition == "treat"
+
+guide_zeros <- data.frame(
+  geneNames = data$geneNames,
+  control_zeros = rowSums(counts[, control_cols] == 0),
+  treat_zeros = rowSums(counts[, treat_cols] == 0)
+)
+
+gene_zeros_raw <- aggregate(
+  cbind(control_zeros, treat_zeros) ~ geneNames,
+  data = guide_zeros,
+  FUN = sum
+)
+
+with(gene_zeros_raw, table(
+  control_has_zeros = control_zeros > 0,
+  treat_has_zeros = treat_zeros > 0
+))
+```
+
+Of 10,000 genes, 2,954 have at least one zero in both groups, 400 only in treatment, 229 only in control, and 6,417 in neither. These tables use unfiltered counts and do not establish zero inflation.
+
+## B. Negative binomial zero diagnostics
+
+```{r bcv-diagnostic}
+plotBCV(dge)
+```
+
+```{r nb-zero-fit}
+mu <- fit$fitted.values
+phi <- rep(fit$dispersion, length.out = nrow(mu))
+
+# NB probability of a zero at each guide × sample
+p_zero <- (1 + phi * mu)^(-1 / phi)
+
+zero_fit <- data.frame(
+  sample_info[, c("sample", "time", "condition")],
+  observed_zeros = colSums(dge$counts == 0),
+  expected_zeros = colSums(p_zero)
+)
+
+zero_fit$difference <- zero_fit$observed_zeros -
+  zero_fit$expected_zeros
+
+zero_fit
+```
+
+What we found:
+
+The fitted NB model predicts almost no T0 zeros, matching the observed T0 data. At T12 it **underpredicts zeros in every sample**.
+
+```{r nb-zero-by-fitted-mean}
+t12 <- sample_info$time == "t12"
+
+zero_bins <- data.frame(
+  condition = rep(as.character(sample_info$condition[t12]),
+                  each = nrow(dge)),
+  fitted_mean = as.vector(mu[, t12]),
+  observed_zero = as.integer(as.vector(dge$counts[, t12] == 0)),
+  predicted_zero = as.vector(p_zero[, t12])
+)
+
+zero_bins$mean_band <- cut(
+  zero_bins$fitted_mean,
+  breaks = c(-Inf, 1, 2, 5, 10, 20, 50, Inf),
+  right = FALSE
+)
+
+aggregate(
+  cbind(observed_zero, predicted_zero) ~ condition + mean_band,
+  data = zero_bins,
+  FUN = mean
+)
+```
+
+What we did: Locate the excess zeroes
+
+What we found:
+
+The excess zeros are concentrated among guides with **low fitted T12 counts**, in both groups. For fitted means of 2–5, about **13%** of observations are zero, versus **5%** predicted by the NB model. At fitted means above 20, neither group has observed zeros.
+
+The observed repeat-zero pattern appears in the opening EDA. The following table compares it with NB predictions under the fitted model.
+
+```{r nb-zero-replicate-pattern}
+for (group in c("control", "treat")) {
+  cols <- sample_info$time == "t12" &
+    sample_info$condition == group
+  
+  p <- p_zero[, cols, drop = FALSE]
+  observed <- rowSums(dge$counts[, cols, drop = FALSE] == 0)
+  
+  # Probability of exactly k zeros across the five replicates
+  prob <- matrix(0, nrow = nrow(p), ncol = 6)
+  prob[, 1] <- 1
+  
+  for (j in seq_len(ncol(p))) {
+    q <- p[, j]
+    prob <- cbind(
+      prob[, 1] * (1 - q),
+      sapply(1:5, function(k) {
+        prob[, k + 1] * (1 - q) + prob[, k] * q
+      })
+    )
+  }
+  
+  print(data.frame(
+    condition = group,
+    zeros_in_5_replicates = 0:5,
+    observed_guides = as.integer(table(factor(observed, levels = 0:5))),
+    NB_expected_guides = round(colSums(prob))
+  ))
+}
+```
+
+## C. Gene-specific NB and ZINB exploration
+
+The following likelihood comparisons examine individual genes and do not constitute a screen-wide gene-level test.
+
+### Gene1027: NB versus ZINB (exploratory)
+
+```{r zinb-gene1027}
+gene_id <- "gene1027"  # Change to a gene you want to examine
+i <- which(dge$genes$geneNames == gene_id)
+stopifnot(length(i) >= 2)
+
+y_matrix <- dge$counts[i, , drop = FALSE]
+
+long <- data.frame(
+  count = as.vector(t(y_matrix)),
+  guide = factor(rep(dge$genes$guideNames[i], each = ncol(y_matrix))),
+  sample = rep(colnames(y_matrix), times = nrow(y_matrix))
+)
+
+info <- sample_info[match(long$sample, sample_info$sample), ]
+long$sample_id <- info$sample_id
+long$time <- info$time
+long$t12_treat <- info$t12_treat
+long$log_library <- log(
+  (dge$samples$lib.size * dge$samples$norm.factors)[
+    match(long$sample, colnames(dge))
+  ]
+)
+
+X <- model.matrix(
+  ~ guide + sample_id + time + t12_treat,
+  data = long
+)
+stopifnot(qr(X)$rank == ncol(X))
+p <- ncol(X)
+
+# Parameters: count-model coefficients, log(NB size), and optionally logit(pi)
+negative_log_likelihood <- function(par, zero_inflated = FALSE) {
+  beta <- par[seq_len(p)]
+  size <- exp(par[p + 1])
+  mu <- exp(as.vector(X %*% beta) + long$log_library)
+  
+  pi <- if (zero_inflated) {
+    plogis(par[p + 2]) * as.integer(long$time == "t12")
+  } else {
+    rep(0, nrow(long))
+  }
+  
+  nb_zero <- dnbinom(0, mu = mu, size = size)
+  
+  log_likelihood <- ifelse(
+    long$count == 0,
+    log(pi + (1 - pi) * nb_zero),
+    log1p(-pi) +
+      dnbinom(long$count, mu = mu, size = size, log = TRUE)
+  )
+  
+  if (any(!is.finite(log_likelihood))) return(1e100)
+  -sum(log_likelihood)
+}
+
+start_beta <- rep(0, p)
+start_beta[1] <- log(mean(long$count) + 1) -
+  mean(long$log_library)
+
+nb <- optim(
+  c(start_beta, log(10)),
+  negative_log_likelihood,
+  method = "BFGS",
+  control = list(maxit = 1000)
+)
+
+zinb <- optim(
+  c(nb$par, qlogis(0.01)),
+  negative_log_likelihood,
+  zero_inflated = TRUE,
+  method = "BFGS",
+  control = list(maxit = 1000)
+)
+
+data.frame(
+  model = c("NB", "ZINB"),
+  convergence = c(nb$convergence, zinb$convergence),
+  AIC = c(2 * length(nb$par) + 2 * nb$value,
+          2 * length(zinb$par) + 2 * zinb$value)
+)
+
+c(
+  T12_extra_zero_probability = plogis(zinb$par[p + 2]),
+  NB_treatment_effect_log2 = nb$par[which(colnames(X) == "t12_treat")] / log(2),
+  ZINB_treatment_effect_log2 = zinb$par[which(colnames(X) == "t12_treat")] / log(2)
+)
+```
+
+```{r}
+long$condition <- info$condition
+
+predict_zero_probability <- function(model, zero_inflated = FALSE) {
+  mu <- exp(as.vector(X %*% model$par[seq_len(p)]) +
+              long$log_library)
+  size <- exp(model$par[p + 1])
+  
+  pi <- if (zero_inflated) {
+    plogis(model$par[p + 2]) * as.integer(long$time == "t12")
+  } else {
+    rep(0, nrow(long))
+  }
+  
+  pi + (1 - pi) * dnbinom(0, mu = mu, size = size)
+}
+
+zero_comparison <- data.frame(
+  time = long$time,
+  condition = long$condition,
+  observed = as.integer(long$count == 0),
+  NB_expected = predict_zero_probability(nb),
+  ZINB_expected = predict_zero_probability(zinb, TRUE)
+)
+
+aggregate(
+  cbind(observed, NB_expected, ZINB_expected) ~ time + condition,
+  data = zero_comparison,
+  FUN = sum
+)
+```
+
+#### Treatment-specific zero component
+
+```{r}
+negative_log_likelihood_treat_ZINB <- function(par) {
+  beta <- par[seq_len(p)]
+  size <- exp(par[p + 1])
+  mu <- exp(as.vector(X %*% beta) + long$log_library)
+  
+  pi_treat <- plogis(par[p + 2])
+  pi <- pi_treat * long$t12_treat
+  
+  nb_zero <- dnbinom(0, mu = mu, size = size)
+  
+  log_likelihood <- ifelse(
+    long$count == 0,
+    log(pi + (1 - pi) * nb_zero),
+    log1p(-pi) +
+      dnbinom(long$count, mu = mu, size = size, log = TRUE)
+  )
+  
+  if (any(!is.finite(log_likelihood))) return(1e100)
+  -sum(log_likelihood)
+}
+
+zinb_treat <- optim(
+  c(nb$par, qlogis(0.1)),
+  negative_log_likelihood_treat_ZINB,
+  method = "BFGS",
+  control = list(maxit = 1000)
+)
+
+data.frame(
+  model = c("NB", "ZINB: shared T12", "ZINB: treated T12 only"),
+  convergence = c(nb$convergence, zinb$convergence,
+                  zinb_treat$convergence),
+  AIC = c(
+    2 * length(nb$par) + 2 * nb$value,
+    2 * length(zinb$par) + 2 * zinb$value,
+    2 * length(zinb_treat$par) + 2 * zinb_treat$value
+  )
+)
+
+pi_treat <- plogis(zinb_treat$par[p + 2])
+conditional_logFC <- zinb_treat$par[
+  which(colnames(X) == "t12_treat")
+] / log(2)
+
+c(
+  extra_zero_probability_treated_T12 = pi_treat,
+  count_component_log2FC = conditional_logFC,
+  marginal_log2FC = conditional_logFC + log2(1 - pi_treat)
+)
+```
+
+What we found:
+
+The treatment-only ZINB has the lowest AIC: **739.06**, compared with **748.23** for shared-T12 ZINB and **767.24** for NB. It estimates an extra-zero probability of **29.6% for treated T12 counts**.
+
+The distinction between its two effects matters:
+
+- **Count component:** log₂ fold change **−5.558**.
+
+- **Overall expected guide abundance, including extra zeros:** **−6.065**.
+
+That overall effect is almost identical to the original NB estimate (**−6.052**). For this gene, ZINB gives a better account of *how* the depletion occurs, while the estimated overall treatment effect barely changes. The AIC result is exploratory because we chose this zero pattern after inspecting the gene.
+
+```{r}
+H <- optimHess(
+  zinb_treat$par,
+  negative_log_likelihood_treat_ZINB
+)
+
+eigenvalues <- eigen(H, symmetric = TRUE,
+                     only.values = TRUE)$values
+min(eigenvalues)
+
+if (all(eigenvalues > 0)) {
+  SE <- sqrt(diag(solve(H)))
+  zi_index <- length(zinb_treat$par)
+  
+  c(
+    pi_estimate = plogis(zinb_treat$par[zi_index]),
+    pi_CI_lower = plogis(zinb_treat$par[zi_index] -
+                           1.96 * SE[zi_index]),
+    pi_CI_upper = plogis(zinb_treat$par[zi_index] +
+                           1.96 * SE[zi_index])
+  )
+}
+```
+
+```{r}
+V <- solve(H)
+beta_index <- which(colnames(X) == "t12_treat")
+zi_index <- length(zinb_treat$par)
+
+pi_treat <- plogis(zinb_treat$par[zi_index])
+
+# Conditional NB count-component log2 fold change
+conditional_est <- zinb_treat$par[beta_index] / log(2)
+conditional_se <- sqrt(V[beta_index, beta_index]) / log(2)
+
+# Overall log2 fold change includes the extra-zero process
+marginal_est <- conditional_est + log2(1 - pi_treat)
+
+gradient <- rep(0, length(zinb_treat$par))
+gradient[beta_index] <- 1 / log(2)
+gradient[zi_index] <- -pi_treat / log(2)
+
+marginal_se <- sqrt(
+  as.numeric(t(gradient) %*% V %*% gradient)
+)
+
+data.frame(
+  effect = c("Count component", "Overall guide abundance"),
+  log2FC = c(conditional_est, marginal_est),
+  lower_95 = c(conditional_est - 1.96 * conditional_se,
+               marginal_est - 1.96 * marginal_se),
+  upper_95 = c(conditional_est + 1.96 * conditional_se,
+               marginal_est + 1.96 * marginal_se)
+)
+```
+
+### A second gene with zeros in both groups (exploratory)
+
+```{r zinb-second-gene}
+# Choose a gene with some, but not all, T12 counts zero in both groups
+guide_zeros <- data.frame(
+  geneNames = dge$genes$geneNames,
+  control_zeros = rowSums(dge$counts[, control_cols, drop = FALSE] == 0),
+  treat_zeros = rowSums(dge$counts[, treat_cols, drop = FALSE] == 0)
+)
+gene_zeros <- aggregate(
+  cbind(control_zeros, treat_zeros) ~ geneNames,
+  data = guide_zeros,
+  FUN = sum
+)
+
+eligible <- subset(
+  gene_zeros,
+  control_zeros >= 2 & control_zeros < 20 &
+    treat_zeros >= 2 & treat_zeros < 20
+)
+stopifnot(nrow(eligible) > 0)
+
+gene_id <- eligible$geneNames[1]
+gene_id
+
+i <- which(dge$genes$geneNames == gene_id)
+y_matrix <- dge$counts[i, , drop = FALSE]
+
+long <- data.frame(
+  count = as.vector(t(y_matrix)),
+  guide = factor(rep(dge$genes$guideNames[i], each = ncol(y_matrix))),
+  sample = rep(colnames(y_matrix), times = nrow(y_matrix))
+)
+
+info <- sample_info[match(long$sample, sample_info$sample), ]
+long$sample_id <- info$sample_id
+long$time <- info$time
+long$condition <- info$condition
+long$t12_treat <- info$t12_treat
+long$log_library <- log(
+  (dge$samples$lib.size * dge$samples$norm.factors)[
+    match(long$sample, colnames(dge))
+  ]
+)
+
+X <- model.matrix(~ guide + sample_id + time + t12_treat,
+                  data = long)
+p <- ncol(X)
+stopifnot(qr(X)$rank == p)
+
+# Refit NB: the previous 'nb' object belonged to gene1027
+start_beta <- rep(0, p)
+start_beta[1] <- log(mean(long$count) + 1) -
+  mean(long$log_library)
+
+nb <- optim(
+  c(start_beta, log(10)),
+  negative_log_likelihood,
+  method = "BFGS",
+  control = list(maxit = 1000)
+)
+
+# Extra-zero probabilities: one for control T12, one for treated T12
+nll_two_pi <- function(par) {
+  mu <- exp(as.vector(X %*% par[seq_len(p)]) +
+              long$log_library)
+  size <- exp(par[p + 1])
+  
+  pi <- numeric(nrow(long))
+  pi[long$time == "t12" & long$condition == "control"] <-
+    plogis(par[p + 2])
+  pi[long$time == "t12" & long$condition == "treat"] <-
+    plogis(par[p + 3])
+  
+  nb_zero <- dnbinom(0, mu = mu, size = size)
+  ll <- ifelse(
+    long$count == 0,
+    log(pi + (1 - pi) * nb_zero),
+    log1p(-pi) +
+      dnbinom(long$count, mu = mu, size = size, log = TRUE)
+  )
+  
+  if (any(!is.finite(ll))) return(1e100)
+  -sum(ll)
+}
+
+zinb_two_pi <- optim(
+  c(nb$par, qlogis(0.1), qlogis(0.1)),
+  nll_two_pi,
+  method = "BFGS",
+  control = list(maxit = 1000)
+)
+
+data.frame(
+  gene = gene_id,
+  model = c("NB", "ZINB: separate probabilities"),
+  convergence = c(nb$convergence, zinb_two_pi$convergence),
+  AIC = c(
+    2 * length(nb$par) + 2 * nb$value,
+    2 * length(zinb_two_pi$par) + 2 * zinb_two_pi$value
+  )
+)
+
+c(
+  pi_control_T12 = plogis(zinb_two_pi$par[p + 2]),
+  pi_treat_T12 = plogis(zinb_two_pi$par[p + 3])
+)
+```
+
+```{r}
+zinb_shared <- optim(
+  c(nb$par, qlogis(0.25)),
+  negative_log_likelihood,
+  zero_inflated = TRUE,
+  method = "BFGS",
+  control = list(maxit = 1000)
+)
+
+data.frame(
+  model = c("NB", "Shared T12 pi", "Separate control/treat pi"),
+  convergence = c(nb$convergence, zinb_shared$convergence,
+                  zinb_two_pi$convergence),
+  AIC = c(
+    2 * length(nb$par) + 2 * nb$value,
+    2 * length(zinb_shared$par) + 2 * zinb_shared$value,
+    2 * length(zinb_two_pi$par) + 2 * zinb_two_pi$value
+  )
+)
+
+plogis(zinb_shared$par[p + 2])
+```
+
+```{r}
+X_null <- X[, colnames(X) != "t12_treat", drop = FALSE]
+
+nll_shared_pi <- function(par, X_model) {
+  k <- ncol(X_model)
+  mu <- exp(as.vector(X_model %*% par[seq_len(k)]) +
+              long$log_library)
+  size <- exp(par[k + 1])
+  
+  pi <- plogis(par[k + 2]) *
+    as.integer(long$time == "t12")
+  
+  nb_zero <- dnbinom(0, mu = mu, size = size)
+  ll <- ifelse(
+    long$count == 0,
+    log(pi + (1 - pi) * nb_zero),
+    log1p(-pi) +
+      dnbinom(long$count, mu = mu, size = size, log = TRUE)
+  )
+  
+  if (any(!is.finite(ll))) return(1e100)
+  -sum(ll)
+}
+
+effect_index <- which(colnames(X) == "t12_treat")
+null_start <- zinb_shared$par[-effect_index]
+
+zinb_null <- optim(
+  null_start,
+  nll_shared_pi,
+  X_model = X_null,
+  method = "BFGS",
+  control = list(maxit = 1000)
+)
+
+LR <- 2 * (zinb_null$value - zinb_shared$value)
+
+c(
+  null_convergence = zinb_null$convergence,
+  treatment_log2FC = zinb_shared$par[effect_index] / log(2),
+  LR_statistic = LR,
+  p_value = pchisq(LR, df = 1, lower.tail = FALSE)
+)
+```
+
+## D. Discordant-gene and zero-pattern investigation
+
+The table and guide-level inspection below expand the comparison in the main report.
+
+```{r discordant-table}
+knitr::kable(head(discordant, 20), digits = 3)
+```
+
+```{r discordant-guide-details}
+# Inspect all guide effects for the first few discordant genes.
+genes_to_inspect <- head(discordant$geneNames, 5)
+
+guide_results[
+  guide_results$geneNames %in% genes_to_inspect,
+  c("guideNames", "geneNames", "logFC", "FDR")
+]
+```
+
+```{r discordant-zero-pattern}
+control_t12 <- sample_info$time == "t12" &
+  sample_info$condition == "control"
+treat_t12 <- sample_info$time == "t12" &
+  sample_info$condition == "treat"
+
+guide_zeros <- data.frame(
+  geneNames = dge$genes$geneNames,
+  control_zeros = rowSums(dge$counts[, control_t12, drop = FALSE] == 0),
+  treat_zeros = rowSums(dge$counts[, treat_t12, drop = FALSE] == 0)
+)
+
+zero_by_gene <- aggregate(
+  cbind(control_zeros, treat_zeros) ~ geneNames,
+  data = guide_zeros,
+  FUN = sum
+)
+
+comparison <- merge(comparison, zero_by_gene,
+                    by = "geneNames", all.x = TRUE)
+
+head(
+  comparison[comparison$geneNames %in% genes_to_inspect,
+             c("geneNames", "classification", "mle_beta", "mle_FDR",
+               "edgeR_median_logFC", "control_zeros", "treat_zeros")],
+  20
+)
+```
+
+Among the MAGeCK-MLE-only examples, four depleted genes had more zero guide counts at treated T12 than at control T12. The strongest case was gene7435, with 19 of 20 treated guide observations equal to zero, compared with one of 20 control observations. In contrast, enriched gene394 had no zero observations in either group. Thus, dropout is associated with several depleted candidates, but it does not explain every disagreement between MAGeCK-MLE and CAMERA.
+
+## E. Supplementary sample ordination
+
+```{r sample-ordination}
+plotMDS(dge, labels = sample_info$sample,
+        col = ifelse(sample_info$condition == "treat", "firebrick", "steelblue"))
+```
